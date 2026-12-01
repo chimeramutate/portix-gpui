@@ -1777,13 +1777,24 @@ impl Image {
             ImageFormat::Bmp => frames_for_image(&self.bytes, image::ImageFormat::Bmp)?,
             ImageFormat::Tiff => frames_for_image(&self.bytes, image::ImageFormat::Tiff)?,
             ImageFormat::Svg => {
-                let pixmap = svg_renderer.render_pixmap(&self.bytes, SvgSize::ScaleFactor(1.0))?;
+                // Same as `img()` loading an SVG file: rendered at 2x, and
+                // premultiplied RGBA turned into the BGRA the renderer expects.
+                let pixmap = svg_renderer.render_pixmap(
+                    &self.bytes,
+                    SvgSize::ScaleFactor(crate::SMOOTH_SVG_SCALE_FACTOR),
+                )?;
 
-                let buffer =
+                let mut buffer =
                     image::ImageBuffer::from_raw(pixmap.width(), pixmap.height(), pixmap.take())
                         .unwrap();
 
-                SmallVec::from_elem(Frame::new(buffer), 1)
+                for pixel in buffer.chunks_exact_mut(4) {
+                    crate::swap_rgba_pa_to_bgra(pixel);
+                }
+
+                let mut image = RenderImage::new(SmallVec::from_elem(Frame::new(buffer), 1));
+                image.scale_factor = crate::SMOOTH_SVG_SCALE_FACTOR;
+                return Ok(Arc::new(image));
             }
         };
 
