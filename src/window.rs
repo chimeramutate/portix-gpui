@@ -856,6 +856,8 @@ pub struct Window {
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
+    /// How much bigger than the platform's size everything is drawn: 1 is as the platform says.
+    zoom: f32,
     pub(crate) bounds_observers: SubscriberSet<(), AnyObserver>,
     appearance: WindowAppearance,
     pub(crate) appearance_observers: SubscriberSet<(), AnyObserver>,
@@ -1239,6 +1241,7 @@ impl Window {
             modifiers,
             capslock,
             scale_factor,
+            zoom: 1.,
             bounds_observers: SubscriberSet::new(),
             appearance,
             appearance_observers: SubscriberSet::new(),
@@ -1673,8 +1676,7 @@ impl Window {
     }
 
     fn bounds_changed(&mut self, cx: &mut App) {
-        self.scale_factor = self.platform_window.scale_factor();
-        self.viewport_size = self.platform_window.content_size();
+        self.apply_zoom();
         self.display_id = self.platform_window.display().map(|display| display.id());
 
         self.refresh();
@@ -1744,7 +1746,7 @@ impl Window {
 
     /// Opens the native title bar context menu, useful when implementing client side decorations (Wayland and X11)
     pub fn show_window_menu(&self, position: Point<Pixels>) {
-        self.platform_window.show_window_menu(position)
+        self.platform_window.show_window_menu(position.map(|c| c * self.zoom))
     }
 
     /// Tells the compositor to take control of window movement (Wayland and X11)
@@ -1814,6 +1816,34 @@ impl Window {
     /// be rendered as two pixels on screen.
     pub fn scale_factor(&self) -> f32 {
         self.scale_factor
+    }
+
+    /// The window's zoom: everything is drawn this many times its size, as
+    /// when a browser zooms a page. Layout sees a viewport that much smaller.
+    pub fn zoom(&self) -> f32 {
+        self.zoom
+    }
+
+    /// Zooms the whole window; `zoom` is kept between 0.5 and 3.
+    pub fn set_zoom(&mut self, zoom: f32) {
+        let zoom = zoom.clamp(0.5, 3.);
+        if zoom != self.zoom {
+            let ratio = self.zoom / zoom;
+            self.zoom = zoom;
+            self.mouse_position = self.mouse_position.map(|c| c * ratio);
+            self.apply_zoom();
+            self.refresh();
+        }
+    }
+
+    fn apply_zoom(&mut self) {
+        self.scale_factor = self.platform_window.scale_factor() * self.zoom;
+        self.viewport_size = self.platform_window.content_size().map(|c| c / self.zoom);
+    }
+
+    /// A point from the platform, in the window's zoomed space.
+    pub(crate) fn unzoom(&self, point: Point<Pixels>) -> Point<Pixels> {
+        point.map(|c| c / self.zoom)
     }
 
     /// The size of an em for the base font of the application. Adjusting this value allows the
@@ -3576,6 +3606,48 @@ impl Window {
             .unwrap_or_else(|| action.name().to_string())
     }
 
+    /// The platform's event with its points in the zoomed space.
+    fn unzoom_event(&self, event: PlatformInput) -> PlatformInput {
+        if self.zoom == 1. {
+            return event;
+        }
+        match event {
+            PlatformInput::MouseMove(mut e) => {
+                e.position = self.unzoom(e.position);
+                PlatformInput::MouseMove(e)
+            }
+            PlatformInput::MouseDown(mut e) => {
+                e.position = self.unzoom(e.position);
+                PlatformInput::MouseDown(e)
+            }
+            PlatformInput::MouseUp(mut e) => {
+                e.position = self.unzoom(e.position);
+                PlatformInput::MouseUp(e)
+            }
+            PlatformInput::MouseExited(mut e) => {
+                e.position = self.unzoom(e.position);
+                PlatformInput::MouseExited(e)
+            }
+            PlatformInput::ScrollWheel(mut e) => {
+                e.position = self.unzoom(e.position);
+                if let crate::ScrollDelta::Pixels(d) = e.delta {
+                    e.delta = crate::ScrollDelta::Pixels(self.unzoom(d));
+                }
+                PlatformInput::ScrollWheel(e)
+            }
+            PlatformInput::FileDrop(FileDropEvent::Entered { position, paths }) => {
+                PlatformInput::FileDrop(FileDropEvent::Entered { position: self.unzoom(position), paths })
+            }
+            PlatformInput::FileDrop(FileDropEvent::Pending { position }) => {
+                PlatformInput::FileDrop(FileDropEvent::Pending { position: self.unzoom(position) })
+            }
+            PlatformInput::FileDrop(FileDropEvent::Submit { position }) => {
+                PlatformInput::FileDrop(FileDropEvent::Submit { position: self.unzoom(position) })
+            }
+            other => other,
+        }
+    }
+
     /// Dispatch a mouse or keyboard event on the window.
     #[profiling::function]
     pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
@@ -3585,6 +3657,7 @@ impl Window {
         // Handlers may set this to true by calling `prevent_default`.
         self.default_prevented = false;
 
+        let event = self.unzoom_event(event);
         let event = match event {
             // Track the mouse position with our own state, since accessing the platform
             // API for the mouse position can only occur on the main thread.
