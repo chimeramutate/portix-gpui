@@ -940,7 +940,12 @@ impl PlatformInputHandler {
 
     fn bounds_for_range(&mut self, range_utf16: Range<usize>) -> Option<Bounds<Pixels>> {
         self.cx
-            .update(|window, cx| self.handler.bounds_for_range(range_utf16, window, cx))
+            .update(|window, cx| {
+                let zoom = window.zoom();
+                self.handler
+                    .bounds_for_range(range_utf16, window, cx)
+                    .map(|b| Bounds { origin: b.origin.map(|c| c * zoom), size: b.size.map(|c| c * zoom) })
+            })
             .ok()
             .flatten()
     }
@@ -956,6 +961,7 @@ impl PlatformInputHandler {
 
     pub fn selected_bounds(&mut self, window: &mut Window, cx: &mut App) -> Option<Bounds<Pixels>> {
         let selection = self.handler.selected_text_range(true, window, cx)?;
+        let zoom = window.zoom();
         self.handler.bounds_for_range(
             if selection.reversed {
                 selection.range.start..selection.range.start
@@ -965,12 +971,16 @@ impl PlatformInputHandler {
             window,
             cx,
         )
+        .map(|b| Bounds { origin: b.origin.map(|c| c * zoom), size: b.size.map(|c| c * zoom) })
     }
 
     #[allow(unused)]
     pub fn character_index_for_point(&mut self, point: Point<Pixels>) -> Option<usize> {
         self.cx
-            .update(|window, cx| self.handler.character_index_for_point(point, window, cx))
+            .update(|window, cx| {
+                let point = window.unzoom(point);
+                self.handler.character_index_for_point(point, window, cx)
+            })
             .ok()
             .flatten()
     }
@@ -1777,13 +1787,24 @@ impl Image {
             ImageFormat::Bmp => frames_for_image(&self.bytes, image::ImageFormat::Bmp)?,
             ImageFormat::Tiff => frames_for_image(&self.bytes, image::ImageFormat::Tiff)?,
             ImageFormat::Svg => {
-                let pixmap = svg_renderer.render_pixmap(&self.bytes, SvgSize::ScaleFactor(1.0))?;
+                // Same as `img()` loading an SVG file: rendered at 2x, and
+                // premultiplied RGBA turned into the BGRA the renderer expects.
+                let pixmap = svg_renderer.render_pixmap(
+                    &self.bytes,
+                    SvgSize::ScaleFactor(crate::SMOOTH_SVG_SCALE_FACTOR),
+                )?;
 
-                let buffer =
+                let mut buffer =
                     image::ImageBuffer::from_raw(pixmap.width(), pixmap.height(), pixmap.take())
                         .unwrap();
 
-                SmallVec::from_elem(Frame::new(buffer), 1)
+                for pixel in buffer.chunks_exact_mut(4) {
+                    crate::swap_rgba_pa_to_bgra(pixel);
+                }
+
+                let mut image = RenderImage::new(SmallVec::from_elem(Frame::new(buffer), 1));
+                image.scale_factor = crate::SMOOTH_SVG_SCALE_FACTOR;
+                return Ok(Arc::new(image));
             }
         };
 
